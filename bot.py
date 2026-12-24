@@ -22,6 +22,8 @@ import zlib
 
 from aiohttp import web, ClientSession, ClientTimeout, ClientError, FormData
 from aiogram import Bot, Dispatcher, Router, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -656,7 +658,7 @@ async def main():
     await store.load()
     spawn(store.autoflush())
 
-    bot = Bot(token=BOT_TOKEN, parse_mode="HTML")
+    bot = Bot(token=BOT_TOKEN,default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     bots[0] = bot
     MAIN_ID = 0
     me = await bot.get_me()
