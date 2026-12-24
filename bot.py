@@ -486,7 +486,12 @@ async def process_code(m: Message, state: FSMContext):
     phone = data.get("phone")
     phone_code_hash = data.get("phone_code_hash")
     session_str = data.get("session")
-
+  
+    if not session_str or not 
+isinstance(session_str, str) or not session_str.startswith('1'):
+        await message.answer("❌ Сессия не
+найдена. Пройди /add_account заново.")
+        return
     client = TelegramClient(StringSession(session_str),
                             TELEGRAM_API_ID, TELEGRAM_API_HASH)
     await client.connect()
