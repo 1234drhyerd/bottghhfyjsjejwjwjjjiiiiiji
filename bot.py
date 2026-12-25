@@ -1016,16 +1016,48 @@ async def admin_cb(c: CallbackQuery, state: FSMContext):
 
 
 # ================= MAIN =================
+from aiohttp import web
+
+
+async def start_health_server():
+    """Мини-HTTP-сервер для Render health-check."""
+    port = int(os.getenv("PORT", "10000"))
+
+    async def health(request):
+        return web.Response(text="ok")
+
+    app = web.Application()
+    app.router.add_get("/", health)
+    app.router.add_get("/health", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Health server on 0.0.0.0:%s", port)
+
+
 async def main():
     db_init()
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN не задан")
+
     bot = Bot(
         token=BOT_TOKEN,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
+
+    # Сбросить вебхук, чтобы избежать конфликтов getUpdates
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+    except Exception as e:
+        logger.warning("delete_webhook: %s", e)
+
+    # Запустить HTTP-сервер для Render
+    await start_health_server()
+
     logger.info("Бот запущен. Админы: %s", ADMIN_IDS)
     await dp.start_polling(bot)
 
