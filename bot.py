@@ -3,10 +3,12 @@ import html
 import json
 import logging
 import os
+import re
 import sqlite3
 import time
 import uuid
 from datetime import datetime
+from urllib.parse import quote_plus
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F, Router
@@ -23,9 +25,11 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     Message,
 )
-from telethon import TelegramClient, events
-from telethon.errors import SessionPasswordNeededError
+from telethon import TelegramClient, events, functions, types
+from telethon.errors import SessionPasswordNeededError, FloodWaitError
 from telethon.sessions import StringSession
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import GetHistoryRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("bot")
@@ -42,6 +46,13 @@ GIGA_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
 TG_API_ID = int(os.getenv("TELEGRAM_API_ID", "0") or 0)
 TG_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 ETEHO_BOT = os.getenv("ETEHO_BOT", "@EtehoDroppBot").strip()
+
+# Ограничения для userbot-агента
+USERBOT_MAX_MESSAGES_PER_TURN = 3          # максимум сообщений за один ход
+USERBOT_IMAGE_COOLDOWN_SEC = 180           # не чаще 1 картинки в 3 минуты
+USERBOT_HISTORY_READ_LIMIT = 30            # сколько сообщений читать из чата
+USERBOT_ACTION_COOLDOWN_SEC = 1.5          # пауза между сообщениями userbot
+
 DB_PATH = "bot.db"
 MAX_HISTORY = 20
 
@@ -50,6 +61,13 @@ _PENDING_CLIENTS: dict = {}
 chat_history: dict = {}
 mirror_sessions: dict = {}
 authorized_admins: set = set()
+
+# userbot-агенты: {acc_id: {"enabled": bool, "last_img": ts, "task": Task|None}}
+userbot_state: dict = {}
+# Пользовательские настройки агента: {user_id: {"acc_id": int|None}}
+userbot_user_cfg: dict = {}
+
+_last_image_ts: dict = {}  # user_id -> ts (антиспам картинок)
 
 
 def esc(s) -> str:
@@ -75,6 +93,10 @@ def db_init():
             name TEXT,
             session TEXT,
             added_at TEXT
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
         )""")
         conn.commit()
 
@@ -145,6 +167,22 @@ def delete_account(acc_id):
         conn.commit()
 
 
+def get_setting(key, default=None):
+    with sqlite3.connect(DB_PATH) as conn:
+        r = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return r[0] if r else default
+
+
+def set_setting(key, value):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT INTO settings(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        conn.commit()
+
+
 # ================= GIGACHAT =================
 class GigaChatClient:
     OAUTH = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
@@ -178,14 +216,20 @@ class GigaChatClient:
         self.expires_at = j["expires_at"] / 1000
         return self.token
 
-    async def chat(self, messages, model="GigaChat-2-Max", timeout=60):
+    async def chat(self, messages, model="GigaChat-2-Max", timeout=60,
+                   functions=None, function_call=None):
         token = await self._token()
         s = await self._s()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        payload = {"model": model, "messages": messages}
+        if functions:
+            payload["functions"] = functions
+        if function_call:
+            payload["function_call"] = function_call
         async with s.post(
             f"{self.BASE}/chat/completions",
             headers=headers,
-            json={"model": model, "messages": messages},
+            json=payload,
             ssl=False,
             timeout=aiohttp.ClientTimeout(total=timeout),
         ) as r:
@@ -203,10 +247,6 @@ class GigaChatClient:
             return await r.read()
 
     async def generate_image(self, prompt):
-        """
-        Пробует несколько стратегий и моделей.
-        Возвращает bytes изображения или бросает RuntimeError с деталями.
-        """
         token = await self._token()
         s = await self._s()
         headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
@@ -223,9 +263,7 @@ class GigaChatClient:
         }]
         errors = []
 
-        # GigaChat и GigaChat-Max поддерживают text2image, GigaChat-2-* обычно нет
         for model in ("GigaChat-Max", "GigaChat", "GigaChat-2-Max", "GigaChat-2"):
-            # ---- Стратегия 1: принудительный вызов функции text2image ----
             try:
                 payload = {
                     "model": model,
@@ -282,7 +320,6 @@ class GigaChatClient:
             except Exception as e:
                 errors.append(f"{model}/fc: {e}")
 
-            # ---- Стратегия 2: прямой "Нарисуй ..." (некоторые модели авто-рисуют) ----
             try:
                 payload = {
                     "model": model,
@@ -310,6 +347,57 @@ class GigaChatClient:
 giga = GigaChatClient()
 
 
+# ================= ИНТЕРНЕТ-КАРТИНКИ =================
+async def fetch_image_from_internet(query: str) -> bytes:
+    """Пытается найти и скачать картинку из интернета по запросу (DuckDuckGo)."""
+    s = aiohttp.ClientSession()
+    try:
+        # 1) получаем vqd-токен
+        q = quote_plus(query)
+        async with s.get(
+            f"https://duckduckgo.com/?q={q}&iax=images&ia=images",
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as r:
+            txt = await r.text()
+        m = re.search(r'vqd=["\']?([\d-]+)', txt)
+        if not m:
+            raise RuntimeError("не удалось получить vqd")
+        vqd = m.group(1)
+        # 2) запрос JSON-результатов
+        async with s.get(
+            "https://duckduckgo.com/i.js",
+            params={"l": "us-en", "o": "json", "q": query, "vqd": vqd, "f": ",,,", "p": "1"},
+            headers={"User-Agent": "Mozilla/5.0", "Referer": "https://duckduckgo.com/"},
+            timeout=aiohttp.ClientTimeout(total=15),
+        ) as r:
+            if r.status != 200:
+                raise RuntimeError(f"ddg {r.status}")
+            data = await r.json()
+        results = data.get("results") or []
+        if not results:
+            raise RuntimeError("ничего не найдено")
+        # 3) скачиваем первую картинку
+        for item in results[:5]:
+            url = item.get("image")
+            if not url:
+                continue
+            try:
+                async with s.get(
+                    url, headers={"User-Agent": "Mozilla/5.0"},
+                    timeout=aiohttp.ClientTimeout(total=20),
+                ) as r:
+                    if r.status == 200:
+                        b = await r.read()
+                        if len(b) > 2000 and b[:2] in (b"\xff\xd8", b"\x89P"):
+                            return b
+            except Exception:
+                continue
+        raise RuntimeError("не удалось скачать картинку")
+    finally:
+        await s.close()
+
+
 # ================= ACCOUNT MANAGER =================
 class AccountManager:
     def __init__(self):
@@ -326,6 +414,280 @@ class AccountManager:
 
 
 am = AccountManager()
+
+
+# ================= USERBOT-АГЕНТ =================
+USERBOT_DEFAULT_PROMPT = (
+    "Ты — автономный ассистент, управляющий Telegram-аккаунтом пользователя. "
+    "Ты можешь вступать в группы, читать историю чатов, писать сообщения, "
+    "отправлять картинки. Действуй строго в рамках промта пользователя. "
+    "Не спамь, не нарушай ToS. Если не уверен — спроси."
+)
+
+
+def get_userbot_prompt() -> str:
+    return get_setting("userbot_prompt", USERBOT_DEFAULT_PROMPT)
+
+
+def userbot_allowed(acc_id: int) -> bool:
+    st = userbot_state.get(acc_id)
+    return bool(st and st.get("enabled"))
+
+
+async def _userbot_typing(client: TelegramClient, entity, seconds: float = 2.0):
+    try:
+        async with client.action(entity, "typing"):
+            await asyncio.sleep(seconds)
+    except Exception:
+        pass
+
+
+async def _userbot_resolve_entity(client, target: str):
+    t = target.strip()
+    try:
+        if t.startswith("@"):
+            return await client.get_entity(t)
+        if t.startswith("+"):
+            return await client.get_entity(t)
+        if re.fullmatch(r"-?\d+", t):
+            return await client.get_entity(int(t))
+        return await client.get_entity(t)
+    except Exception as e:
+        raise RuntimeError(f"не удалось найти {t}: {e}")
+
+
+async def userbot_action(acc_id: int, action: dict) -> str:
+    """Выполняет одно действие агента. Возвращает строку-результат."""
+    acc = get_account(acc_id)
+    if not acc:
+        return "аккаунт не найден"
+    client = await am.get_client(acc["session"])
+    typ = action.get("type")
+
+    if typ == "join":
+        target = action.get("target", "")
+        ent = await _userbot_resolve_entity(client, target)
+        await client(JoinChannelRequest(ent))
+        return f"вступил в {target}"
+
+    if typ == "read_history":
+        target = action.get("target", "")
+        ent = await _userbot_resolve_entity(client, target)
+        limit = int(action.get("limit") or USERBOT_HISTORY_READ_LIMIT)
+        msgs = await client.get_messages(ent, limit=min(limit, 50))
+        lines = []
+        for m in reversed(msgs):
+            who = "Я" if m.out else "Он"
+            txt = (m.raw_text or "[медиа]")[:200]
+            lines.append(f"{who}: {txt}")
+        return "\n".join(lines) or "история пуста"
+
+    if typ == "send_message":
+        target = action.get("target", "")
+        ent = await _userbot_resolve_entity(client, target)
+        text = action.get("text", "")
+        count = int(action.get("count") or 1)
+        count = max(1, min(count, USERBOT_MAX_MESSAGES_PER_TURN))
+        sent = 0
+        for i in range(count):
+            await _userbot_typing(client, ent, seconds=min(3.0, 1.0 + len(text) / 200))
+            try:
+                await client.send_message(ent, text)
+                sent += 1
+            except FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 1)
+                await client.send_message(ent, text)
+                sent += 1
+            except Exception as e:
+                return f"ошибка отправки: {e}"
+            await asyncio.sleep(USERBOT_ACTION_COOLDOWN_SEC)
+        return f"отправлено {sent} сообщений в {target}"
+
+    if typ == "send_image":
+        target = action.get("target", "")
+        query = action.get("query", "")
+        ent = await _userbot_resolve_entity(client, target)
+        # антиспам
+        now = time.time()
+        last = _last_image_ts.get(acc_id, 0)
+        if now - last < USERBOT_IMAGE_COOLDOWN_SEC:
+            return f"картинки пока нельзя (кулдаун {int(USERBOT_IMAGE_COOLDOWN_SEC - (now-last))}с)"
+        try:
+            img = await fetch_image_from_internet(query)
+        except Exception:
+            img = await giga.generate_image(query)
+        tmp = f"userbot_img_{uuid.uuid4().hex}.jpg"
+        with open(tmp, "wb") as f:
+            f.write(img)
+        try:
+            await client.send_file(ent, tmp, caption=action.get("caption") or query[:200])
+        finally:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        _last_image_ts[acc_id] = now
+        return f"отправлена картинка по запросу '{query}' в {target}"
+
+    if typ == "leave":
+        target = action.get("target", "")
+        ent = await _userbot_resolve_entity(client, target)
+        await client.delete_dialog(ent)
+        return f"покинул {target}"
+
+    if typ == "dialogs":
+        dialogs = await client.get_dialogs(limit=30)
+        return "\n".join(f"{d.name} ({getattr(d.entity, 'username', None) or '—'})" for d in dialogs)
+
+    return f"неизвестное действие: {typ}"
+
+
+USERBOT_TOOLS = [
+    {
+        "name": "join_chat",
+        "description": "Вступить в группу/канал по ссылке или @username",
+        "parameters": {
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "read_history",
+        "description": "Прочитать последние сообщения из чата",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "limit": {"type": "integer"},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "send_message",
+        "description": "Отправить сообщение (можно несколько подряд)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "text": {"type": "string"},
+                "count": {"type": "integer"},
+            },
+            "required": ["target", "text"],
+        },
+    },
+    {
+        "name": "send_image",
+        "description": "Найти/сгенерировать и отправить картинку (не злоупотреблять!)",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "query": {"type": "string"},
+                "caption": {"type": "string"},
+            },
+            "required": ["target", "query"],
+        },
+    },
+    {
+        "name": "leave_chat",
+        "description": "Покинуть чат",
+        "parameters": {
+            "type": "object",
+            "properties": {"target": {"type": "string"}},
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "list_dialogs",
+        "description": "Показать список диалогов",
+        "parameters": {"type": "object", "properties": {}},
+    },
+]
+
+# маппинг имя_функции -> тип действия
+_TOOL_TO_TYPE = {
+    "join_chat": "join",
+    "read_history": "read_history",
+    "send_message": "send_message",
+    "send_image": "send_image",
+    "leave_chat": "leave",
+    "list_dialogs": "dialogs",
+}
+
+
+async def userbot_agent_turn(acc_id: int, user_text: str, notify_chat_id: int, bot: Bot):
+    """
+    Один ход агента: получает текст от пользователя, спрашивает GigaChat
+    с инструментами, выполняет действия, возвращает ответ.
+    """
+    acc = get_account(acc_id)
+    if not acc:
+        return
+    client = await am.get_client(acc["session"])
+    me = await client.get_me()
+    system_prompt = get_userbot_prompt()
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": (
+            f"Ты управляешь аккаунтом: {me.first_name or ''} {me.last_name or ''} "
+            f"(@{me.username or '—'}, id {me.id}). "
+            f"Лимиты: не более {USERBOT_MAX_MESSAGES_PER_TURN} сообщений за ход, "
+            f"картинки не чаще 1 раза в {USERBOT_IMAGE_COOLDOWN_SEC} сек. "
+            "Используй инструменты, когда нужно. Если действие не требуется — просто ответь."
+        )},
+        {"role": "user", "content": user_text},
+    ]
+
+    try:
+        await bot.send_chat_action(notify_chat_id, ChatAction.TYPING)
+    except Exception:
+        pass
+
+    results_log = []
+    try:
+        for _ in range(4):  # до 4 раундов tool-calling
+            res = await giga.chat(
+                messages,
+                functions=USERBOT_TOOLS,
+                function_call="auto",
+                timeout=90,
+            )
+            msg = res["choices"][0]["message"]
+            fc = msg.get("function_call")
+            if not fc:
+                answer = msg.get("content") or "(пусто)"
+                results_log.append(f"💬 {answer[:1500]}")
+                break
+            fname = fc.get("name")
+            try:
+                args = json.loads(fc.get("arguments") or "{}")
+            except Exception:
+                args = {}
+            action = {"type": _TOOL_TO_TYPE.get(fname, "unknown"), **args}
+            try:
+                r = await userbot_action(acc_id, action)
+            except Exception as e:
+                r = f"ошибка: {e}"
+            results_log.append(f"⚙️ {fname}: {str(r)[:500]}")
+            # добавляем результат в контекст
+            messages.append({
+                "role": "assistant", "content": "", "function_call": fc
+            })
+            messages.append({
+                "role": "function", "name": fname, "content": json.dumps({"result": r}, ensure_ascii=False)
+            })
+    except Exception as e:
+        results_log.append(f"❌ ошибка агента: {e}")
+
+    text_out = "\n".join(results_log) if results_log else "🤷 агент ничего не сделал"
+    for i in range(0, len(text_out), 3500):
+        try:
+            await bot.send_message(notify_chat_id, text_out[i:i + 3500])
+        except Exception:
+            pass
 
 
 # ================= STATES =================
@@ -349,6 +711,11 @@ class MirrorStates(StatesGroup):
     waiting_reply = State()
 
 
+class UserbotStates(StatesGroup):
+    waiting_prompt = State()
+    waiting_command = State()
+
+
 # ================= ROUTER =================
 router = Router()
 
@@ -364,21 +731,14 @@ def admin_kb():
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm:broadcast"),
          InlineKeyboardButton(text="🌐 Аккаунты", callback_data="adm:accounts")],
         [InlineKeyboardButton(text="🔍 Создать зеркало", callback_data="adm:mirror")],
+        [InlineKeyboardButton(text="🤖 Userbot", callback_data="adm:userbot")],
         [InlineKeyboardButton(text="❌ Закрыть", callback_data="adm:close")],
     ])
 
 
 # =====================================================================
-# ВАЖНО: ПОРЯДОК РЕГИСТРАЦИИ ХЕНДЛЕРОВ
-#   1. Управляющие команды (cancel/start/help/mirror/reply/admin)
-#   2. State-специфичные хендлеры (ввод телефона, кода, пароля, зеркало)
-#   3. Обычные команды (image, login, add_account, accounts, ...)
-#   4. AI-чат (не-команды)
-#   5. Fallback для неизвестных команд
+# 1. УПРАВЛЯЮЩИЕ КОМАНДЫ
 # =====================================================================
-
-
-# ---------- 1. УПРАВЛЯЮЩИЕ КОМАНДЫ (всегда работают) ----------
 @router.message(Command("start"))
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
@@ -386,7 +746,7 @@ async def cmd_start(m: Message, state: FSMContext):
     save_user(m.from_user)
     await m.answer(
         f"👋 Привет, {esc(m.from_user.first_name)}!\n\n"
-        "🤖 AI-бот на GigaChat.\n\n"
+        "🤖 AI-бот на GigaChat + Userbot.\n\n"
         "💬 Просто напиши текст — отвечу\n"
         "🖼 /image &lt;описание&gt; — сгенерировать картинку\n"
         "👤 /profile — профиль\n"
@@ -399,12 +759,30 @@ async def cmd_start(m: Message, state: FSMContext):
 async def cmd_help(m: Message, state: FSMContext):
     await state.clear()
     await m.answer(
-        "📚 <b>Команды:</b>\n\n"
+        "📚 <b>Команды</b>\n\n"
+        "<b>Чат и картинки:</b>\n"
         "💬 Любой текст — чат с GigaChat\n"
-        "🖼 /image &lt;описание&gt; — картинка\n"
-        "👤 /profile — профиль\n"
+        "🖼 /image &lt;описание&gt; — сгенерировать картинку\n"
+        "🔎 /search_image &lt;запрос&gt; — найти картинку в интернете\n"
         "🔄 /reset — сбросить контекст\n"
+        "👤 /profile — профиль\n\n"
+        "<b>Аккаунты (admin):</b>\n"
         "🔐 /admin — админ-панель\n"
+        "📱 /login или /add_account — добавить аккаунт\n"
+        "🌐 /accounts — список аккаунтов\n"
+        "🗑 /del_account &lt;id&gt; — удалить аккаунт\n"
+        "📨 /send &lt;id&gt; &lt;@user&gt; &lt;текст&gt; — отправить сообщение\n"
+        "➕ /join &lt;id&gt; &lt;ссылка&gt; — вступить в чат\n"
+        "➖ /leave &lt;id&gt; &lt;ссылка&gt; — покинуть чат\n"
+        "👤 /me &lt;id&gt; — инфо об аккаунте\n"
+        "💬 /dialogs &lt;id&gt; — список диалогов\n\n"
+        "<b>Userbot (AI-агент):</b>\n"
+        "🧠 /userbot_prompt &lt;текст&gt; — задать промт агента\n"
+        "🤖 /userbot on &lt;id&gt; | off &lt;id&gt; — включить/выключить агента\n"
+        "⚡ /agent &lt;id&gt; &lt;команда&gt; — выполнить команду агентом\n"
+        "🔁 /userbot_status — статус агентов\n\n"
+        "<b>Прочее:</b>\n"
+        "🔍 /mirror &lt;токен&gt; — зеркало Eteho\n"
         "❌ /cancel — отмена действия"
     )
 
@@ -470,7 +848,9 @@ async def cmd_admin(m: Message, state: FSMContext):
     await m.answer("🔑 Введите пароль администратора:")
 
 
-# ---------- 2. STATE-ХЕНДЛЕРЫ ----------
+# =====================================================================
+# 2. STATE-ХЕНДЛЕРЫ
+# =====================================================================
 @router.message(AdminStates.waiting_password, F.text & ~F.text.startswith("/"))
 async def admin_password(m: Message, state: FSMContext):
     if m.text.strip() == ADMIN_PASSWORD:
@@ -607,7 +987,7 @@ async def _finish_add(m: Message, state: FSMContext, client: TelegramClient):
         f"ID: <code>{acc_id}</code>\n"
         f"Имя: {esc(name)}\n"
         f"Телефон: {esc(phone)}\n\n"
-        "Теперь: /mirror &lt;токен&gt;"
+        "Теперь: /mirror &lt;токен&gt; или /userbot on &lt;id&gt;"
     )
 
 
@@ -617,7 +997,7 @@ async def mirror_token_input(m: Message, state: FSMContext):
     await start_mirror_session(m, state, m.text.strip())
 
 
-# --- Зеркало: ожидание ответа пользователя (ЛОВИТ ВСЁ, включая /image, /table, голый текст) ---
+# --- Зеркало: ожидание ответа ---
 @router.message(MirrorStates.waiting_reply, F.text)
 async def mirror_reply_state(m: Message, state: FSMContext):
     sess = mirror_sessions.get(m.from_user.id)
@@ -632,7 +1012,29 @@ async def mirror_reply_state(m: Message, state: FSMContext):
         await m.answer(f"❌ Ошибка пересылки: {esc(str(e)[:300])}")
 
 
-# ---------- 3. ОБЫЧНЫЕ КОМАНДЫ ----------
+# --- Userbot: ожидание промта ---
+@router.message(UserbotStates.waiting_prompt, F.text & ~F.text.startswith("/"))
+async def userbot_prompt_input(m: Message, state: FSMContext):
+    set_setting("userbot_prompt", m.text.strip())
+    await state.clear()
+    await m.answer("✅ Промт userbot-агента сохранён.")
+
+# --- Userbot: ожидание команды агенту ---
+@router.message(UserbotStates.waiting_command, F.text & ~F.text.startswith("/"))
+async def userbot_command_input(m: Message, state: FSMContext):
+    data = await state.get_data()
+    acc_id = data.get("acc_id")
+    await state.clear()
+    if not acc_id:
+        await m.answer("❌ Аккаунт потерян")
+        return
+    await m.answer("🤖 Агент думает…")
+    await userbot_agent_turn(acc_id, m.text.strip(), m.chat.id, m.bot)
+
+
+# =====================================================================
+# 3. ОБЫЧНЫЕ КОМАНДЫ
+# =====================================================================
 @router.message(Command("profile"))
 async def cmd_profile(m: Message, state: FSMContext):
     save_user(m.from_user)
@@ -681,6 +1083,34 @@ async def do_generate_image(m: Message, prompt: str):
         await m.answer(f"❌ Ошибка: {esc(str(e)[:500])}")
 
 
+@router.message(Command("search_image"))
+async def cmd_search_image(m: Message):
+    save_user(m.from_user)
+    if is_blocked(m.from_user.id):
+        await m.answer("⛔ Вы заблокированы")
+        return
+    query = m.text[len("/search_image"):].strip()
+    if not query:
+        await m.answer("Использование: /search_image &lt;запрос&gt;")
+        return
+    now = time.time()
+    last = _last_image_ts.get(m.from_user.id, 0)
+    if now - last < 30:
+        await m.answer("⏳ Подожди 30 секунд между картинками.")
+        return
+    await m.bot.send_chat_action(m.chat.id, ChatAction.UPLOAD_PHOTO)
+    try:
+        img = await fetch_image_from_internet(query)
+        await m.answer_photo(
+            BufferedInputFile(img, filename="search.jpg"),
+            caption=f"🔎 {esc(query[:200])}",
+        )
+        _last_image_ts[m.from_user.id] = now
+        inc_requests(m.from_user.id)
+    except Exception as e:
+        await m.answer(f"❌ Не удалось найти картинку: {esc(str(e)[:300])}")
+
+
 @router.message(Command("login"))
 @router.message(Command("add_account"))
 async def cmd_login(m: Message, state: FSMContext):
@@ -704,7 +1134,9 @@ async def cmd_accounts(m: Message):
         return
     txt = "🌐 <b>Аккаунты:</b>\n\n"
     for a in accs:
-        txt += f"#{a['id']} — {esc(a['name'])} ({esc(a['phone'])})\n"
+        st = userbot_state.get(a["id"], {}).get("enabled")
+        mark = "🤖" if st else ""
+        txt += f"#{a['id']} — {esc(a['name'])} ({esc(a['phone'])}) {mark}\n"
     await m.answer(txt)
 
 
@@ -829,6 +1261,101 @@ async def cmd_dialogs(m: Message):
         await m.answer(f"❌ Ошибка: {esc(str(e)[:300])}")
 
 
+# =====================================================================
+# USERBOT КОМАНДЫ
+# =====================================================================
+@router.message(Command("userbot_prompt"))
+async def cmd_userbot_prompt(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        await m.answer("⛔ Только администраторы")
+        return
+    text = m.text[len("/userbot_prompt"):].strip()
+    if not text:
+        await state.set_state(UserbotStates.waiting_prompt)
+        await m.answer(
+            f"🧠 Текущий промт:\n<code>{esc(get_userbot_prompt()[:1000])}</code>\n\n"
+            "Отправь новый промт (или /cancel):"
+        )
+        return
+    set_setting("userbot_prompt", text)
+    await m.answer("✅ Промт обновлён.")
+
+
+@router.message(Command("userbot"))
+async def cmd_userbot(m: Message):
+    if not is_admin(m.from_user.id):
+        await m.answer("⛔ Только администраторы")
+        return
+    parts = m.text.split()
+    if len(parts) < 2:
+        await m.answer(
+            "Использование:\n"
+            "/userbot on &lt;id&gt; — включить агента\n"
+            "/userbot off &lt;id&gt; — выключить\n"
+            "/userbot_status — статус"
+        )
+        return
+    cmd = parts[1].lower()
+    if cmd == "status":
+        await cmd_userbot_status(m)
+        return
+    if len(parts) < 3 or not parts[2].isdigit():
+        await m.answer("Укажи ID аккаунта: /userbot on &lt;id&gt;")
+        return
+    acc_id = int(parts[2])
+    acc = get_account(acc_id)
+    if not acc:
+        await m.answer("❌ Аккаунт не найден")
+        return
+    if cmd == "on":
+        userbot_state.setdefault(acc_id, {})["enabled"] = True
+        await m.answer(f"🤖 Userbot-агент включён для аккаунта #{acc_id} ({esc(acc['name'])}).")
+    elif cmd == "off":
+        userbot_state.setdefault(acc_id, {})["enabled"] = False
+        await m.answer(f"🛑 Userbot-агент выключен для аккаунта #{acc_id}.")
+    else:
+        await m.answer("❓ Неизвестная подкоманда. on / off / status")
+
+
+@router.message(Command("userbot_status"))
+async def cmd_userbot_status(m: Message):
+    if not is_admin(m.from_user.id):
+        return
+    accs = get_accounts()
+    if not accs:
+        await m.answer("Нет аккаунтов.")
+        return
+    lines = ["🤖 <b>Статус userbot-агентов:</b>\n"]
+    for a in accs:
+        en = userbot_state.get(a["id"], {}).get("enabled", False)
+        lines.append(f"#{a['id']} {esc(a['name'])} — {'🟢 on' if en else '🔴 off'}")
+    lines.append(f"\n🧠 Промт: <code>{esc(get_userbot_prompt()[:200])}</code>")
+    await m.answer("\n".join(lines))
+
+
+@router.message(Command("agent"))
+async def cmd_agent(m: Message, state: FSMContext):
+    """Выполнить команду агентом: /agent <id> <команда>"""
+    if not is_admin(m.from_user.id):
+        await m.answer("⛔ Только администраторы")
+        return
+    parts = m.text.split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        await m.answer("Использование: /agent &lt;id&gt; &lt;команда&gt;")
+        return
+    acc_id = int(parts[1])
+    acc = get_account(acc_id)
+    if not acc:
+        await m.answer("❌ Аккаунт не найден")
+        return
+    if not userbot_allowed(acc_id):
+        await m.answer(f"⚠️ Агент для #{acc_id} выключен. Включи: /userbot on {acc_id}")
+        return
+    command = parts[2].strip()
+    await m.answer("🤖 Агент думает…")
+    await userbot_agent_turn(acc_id, command, m.chat.id, m.bot)
+
+
 # ---------- START MIRROR ----------
 async def start_mirror_session(m: Message, state: FSMContext, token: str):
     accs = get_accounts()
@@ -883,7 +1410,9 @@ async def start_mirror_session(m: Message, state: FSMContext, token: str):
         await m.answer(f"❌ Ошибка запуска зеркала: {esc(str(e)[:300])}")
 
 
-# ---------- 4. AI-ЧАТ (все пользователи) ----------
+# =====================================================================
+# 4. AI-ЧАТ (все пользователи)
+# =====================================================================
 @router.message(F.text & ~F.text.startswith("/"))
 async def ai_chat_handler(m: Message, state: FSMContext):
     save_user(m.from_user)
@@ -985,7 +1514,8 @@ async def admin_cb(c: CallbackQuery, state: FSMContext):
                 "/join &lt;id&gt; &lt;ссылка&gt;\n"
                 "/leave &lt;id&gt; &lt;ссылка&gt;\n"
                 "/me &lt;id&gt;\n"
-                "/dialogs &lt;id&gt;"
+                "/dialogs &lt;id&gt;\n\n"
+                "🤖 /userbot on &lt;id&gt;"
             )
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🔙 Назад", callback_data="adm:panel")]
@@ -1002,6 +1532,30 @@ async def admin_cb(c: CallbackQuery, state: FSMContext):
         await state.set_state(MirrorStates.waiting_token)
         await c.message.answer("🔑 Отправь токен для @EtehoDroppBot (или /cancel):")
         await c.answer()
+
+    elif action == "userbot":
+        accs = get_accounts()
+        if not accs:
+            await c.answer("Сначала /login", show_alert=True)
+            return
+        lines = ["🤖 <b>Userbot-агенты</b>\n"]
+        for a in accs:
+            en = userbot_state.get(a["id"], {}).get("enabled", False)
+            lines.append(f"#{a['id']} {esc(a['name'])} — {'🟢 on' if en else '🔴 off'}")
+        lines.append(
+            "\nКоманды:\n"
+            "/userbot_prompt — задать промт\n"
+            "/userbot on &lt;id&gt;\n"
+            "/userbot off &lt;id&gt;\n"
+            "/agent &lt;id&gt; &lt;команда&gt;"
+        )
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔙 Назад", callback_data="adm:panel")]
+        ])
+        try:
+            await c.message.edit_text("\n".join(lines), reply_markup=kb)
+        except Exception:
+            await c.message.answer("\n".join(lines), reply_markup=kb)
 
     elif action == "close":
         authorized_admins.discard(c.from_user.id)
@@ -1049,13 +1603,11 @@ async def main():
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(router)
 
-    # Сбросить вебхук, чтобы избежать конфликтов getUpdates
     try:
         await bot.delete_webhook(drop_pending_updates=True)
     except Exception as e:
         logger.warning("delete_webhook: %s", e)
 
-    # Запустить HTTP-сервер для Render
     await start_health_server()
 
     logger.info("Бот запущен. Админы: %s", ADMIN_IDS)
