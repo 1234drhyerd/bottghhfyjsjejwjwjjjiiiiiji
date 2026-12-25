@@ -56,6 +56,7 @@ USERBOT_MAX_MESSAGES_PER_TURN = 3
 USERBOT_IMAGE_COOLDOWN_SEC = 180
 USERBOT_HISTORY_READ_LIMIT = 30
 USERBOT_ACTION_COOLDOWN_SEC = 1.5
+USERBOT_MIN_INTERVAL_PER_CHAT = 5
 
 DB_PATH = "bot.db"
 MAX_HISTORY = 20
@@ -65,7 +66,11 @@ _PENDING_CLIENTS: dict = {}
 chat_history: dict = {}
 mirror_sessions: dict = {}
 authorized_admins: set = set()
+
 userbot_state: dict = {}
+userbot_listeners: dict = {}
+userbot_locks: dict = {}
+userbot_last_turn: dict = {}
 _last_image_ts: dict = {}
 
 
@@ -440,7 +445,7 @@ async def fetch_image_from_internet(query: str) -> bytes:
         await s.close()
 
 
-# ================= TTS (без доп. библиотек) =================
+# ================= TTS =================
 async def text_to_speech(text: str, lang: str = "ru") -> bytes:
     url = "https://translate.google.com/translate_tts"
     params = {
@@ -497,6 +502,14 @@ def userbot_allowed(acc_id: int) -> bool:
     return bool(st and st.get("enabled"))
 
 
+def save_userbot_enabled(acc_id: int, enabled: bool):
+    set_setting(f"userbot_enabled:{acc_id}", "1" if enabled else "0")
+
+
+def is_userbot_enabled_persisted(acc_id: int) -> bool:
+    return get_setting(f"userbot_enabled:{acc_id}", "0") == "1"
+
+
 async def _userbot_typing(client: TelegramClient, entity, seconds: float = 2.0):
     try:
         async with client.action(entity, "typing"):
@@ -506,7 +519,7 @@ async def _userbot_typing(client: TelegramClient, entity, seconds: float = 2.0):
 
 
 async def _userbot_resolve_entity(client, target: str):
-    t = target.strip()
+    t = str(target).strip()
     try:
         if t.startswith("@"):
             return await client.get_entity(t)
@@ -528,8 +541,11 @@ async def userbot_action(acc_id: int, action: dict) -> str:
 
     if typ == "join":
         target = action.get("target", "")
-        ent = await _userbot_resolve_entity(client, target)
-        await client(JoinChannelRequest(ent))
+        try:
+            await client.join_chat(target)
+        except Exception:
+            ent = await _userbot_resolve_entity(client, target)
+            await client(JoinChannelRequest(ent))
         return f"вступил в {target}"
 
     if typ == "read_history":
@@ -693,6 +709,97 @@ async def userbot_agent_turn(acc_id: int, user_text: str, notify_chat_id: int, b
             pass
 
 
+# ================= USERBOT AUTO-LISTENER =================
+async def attach_userbot_listener(acc_id: int, admin_chat_id: int, bot: Bot):
+    if acc_id in userbot_listeners:
+        return
+    acc = get_account(acc_id)
+    if not acc:
+        return
+    try:
+        client = await am.get_client(acc["session"])
+    except Exception as e:
+        logger.error(f"attach_userbot_listener connect: {e}")
+        return
+
+    async def on_new(event):
+        try:
+            if event.out:
+                return
+            if not userbot_allowed(acc_id):
+                return
+            sender = await event.get_sender()
+            if getattr(sender, "bot", False):
+                return
+
+            key = (acc_id, event.chat_id)
+            now = time.time()
+            if now - userbot_last_turn.get(key, 0) < USERBOT_MIN_INTERVAL_PER_CHAT:
+                return
+            userbot_last_turn[key] = now
+
+            sender_name = "unknown"
+            try:
+                sender_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or str(sender.id)
+                uname = getattr(sender, "username", None)
+                if uname:
+                    sender_name += f" (@{uname})"
+            except Exception:
+                pass
+
+            chat_title = ""
+            try:
+                chat = await event.get_chat()
+                chat_title = getattr(chat, "title", None) or getattr(chat, "username", None) or str(event.chat_id)
+            except Exception:
+                chat_title = str(event.chat_id)
+
+            text = event.raw_text or "[медиа/не текст]"
+            cmd = (
+                f"[ВХОДЯЩЕЕ СООБЩЕНИЕ]\n"
+                f"Чат: {chat_title} (chat_id={event.chat_id})\n"
+                f"От: {sender_name}\n"
+                f"Текст: {text}\n\n"
+                f"Если нужно ответить — используй send_message с target='{event.chat_id}' и text='ответ'. "
+                f"Если отвечать не нужно — просто ничего не делай."
+            )
+
+            lock = userbot_locks.setdefault(acc_id, asyncio.Lock())
+            async with lock:
+                await userbot_agent_turn(acc_id, cmd, admin_chat_id, bot)
+        except Exception as e:
+            logger.error(f"on_new listener error: {e}")
+
+    handler = client.add_event_handler(on_new, events.NewMessage(incoming=True))
+    userbot_listeners[acc_id] = handler
+    logger.info(f"Userbot listener attached for acc #{acc_id}")
+
+
+async def detach_userbot_listener(acc_id: int):
+    handler = userbot_listeners.pop(acc_id, None)
+    if not handler:
+        return
+    acc = get_account(acc_id)
+    if not acc:
+        return
+    try:
+        client = await am.get_client(acc["session"])
+        client.remove_event_handler(handler)
+    except Exception:
+        pass
+
+
+async def restore_userbots(bot: Bot):
+    for acc in get_accounts():
+        acc_id = acc["id"]
+        if is_userbot_enabled_persisted(acc_id):
+            userbot_state.setdefault(acc_id, {})["enabled"] = True
+            chat_id = int(get_setting(f"userbot_admin_chat:{acc_id}", "0") or 0)
+            if chat_id:
+                await attach_userbot_listener(acc_id, chat_id, bot)
+    logger.info("Userbots restored")
+
+
 # ================= STATES =================
 class AdminStates(StatesGroup):
     waiting_password = State()
@@ -788,6 +895,7 @@ async def cmd_help(m: Message, state: FSMContext):
         "/login — добавить Telegram-аккаунт\n"
         "/logout [id] — выйти/удалить аккаунт\n"
         "/userbot_prompt &lt;текст&gt; — промт userbot-агента\n"
+        "/debug — диагностика (для админа)\n"
         "/help — эта справка"
     )
 
@@ -1097,7 +1205,7 @@ async def userbot_command_input(m: Message, state: FSMContext):
     await userbot_agent_turn(acc_id, m.text.strip(), m.chat.id, m.bot)
 
 
-# ---------- State-хендлеры для новых команд ----------
+# --- State-хендлеры для новых команд ---
 @router.message(ExtraStates.waiting_ask, F.text & ~F.text.startswith("/"))
 async def st_ask(m: Message, state: FSMContext):
     await state.clear()
@@ -1190,7 +1298,6 @@ async def cmd_image(m: Message, state: FSMContext):
     if is_blocked(m.from_user.id):
         await m.answer("⛔ Вы заблокированы")
         return
-    # берём текст после первой команды
     parts = m.text.split(maxsplit=1)
     prompt = parts[1].strip() if len(parts) > 1 else ""
     if not prompt:
@@ -1288,7 +1395,6 @@ async def handle_tts(m: Message, t: str):
     await m.bot.send_chat_action(m.chat.id, ChatAction.RECORD_VOICE)
     try:
         lang = get_setting(f"lang:{m.from_user.id}", "ru")
-        # нормализуем код языка для Google TTS
         tl = {"ru": "ru", "en": "en", "de": "de", "fr": "fr", "es": "es",
               "uk": "uk", "kk": "kk"}.get(lang[:2].lower(), "ru")
         audio = await text_to_speech(t, tl)
@@ -1304,7 +1410,6 @@ async def handle_tts(m: Message, t: str):
 @router.message(Command("translate"))
 async def cmd_translate(m: Message, state: FSMContext):
     parts = m.text.split(maxsplit=2)
-    # формат: /translate [lang] текст  или /translate текст
     if len(parts) >= 3 and re.fullmatch(r"[a-zA-Z]{2,5}", parts[1]):
         target, text = parts[1], parts[2]
     elif len(parts) >= 2:
@@ -1315,11 +1420,6 @@ async def cmd_translate(m: Message, state: FSMContext):
         await m.answer("🌐 Формат: <code>/translate en Привет</code> или просто текст:")
         return
     await handle_translate_pair(m, target, text)
-
-
-@router.message(Command("translate2"))  # заглушка не используется
-async def _dummy(m: Message):
-    return
 
 
 async def handle_translate(m: Message, raw: str):
@@ -1348,7 +1448,6 @@ async def handle_translate_pair(m: Message, target: str, text: str):
 
 @router.message(Command("summary"))
 async def cmd_summary(m: Message, state: FSMContext):
-    # если ответ на сообщение — суммируем его
     text = ""
     if m.reply_to_message and m.reply_to_message.text:
         text = m.reply_to_message.text
@@ -1393,7 +1492,6 @@ async def cmd_remind(m: Message, state: FSMContext):
 
 
 async def handle_remind(m: Message, body: str):
-    # 1) относительное: 10m, 2h, 30s, 1d
     mm = re.match(r"^(\d+)\s*(s|m|h|d)\s+(.+)$", body, re.I)
     if mm:
         n = int(mm.group(1))
@@ -1405,7 +1503,6 @@ async def handle_remind(m: Message, body: str):
         await m.answer(f"⏰ Напомню через {n}{unit}: <code>{esc(text)}</code>")
         return
 
-    # 2) абсолютное: HH:MM
     mm = re.match(r"^(\d{1,2}):(\d{2})\s+(.+)$", body)
     if mm:
         h, mi = int(mm.group(1)), int(mm.group(2))
@@ -1554,19 +1651,23 @@ async def cmd_logout(m: Message):
         acc = accs[-1]
         acc_id = acc["id"]
 
-    # отключаем клиент и удаляем сессию
+    try:
+        await detach_userbot_listener(acc_id)
+    except Exception:
+        pass
+
     try:
         c = am.clients.pop(acc["session"], None)
         if c:
-            await c.log_out()
-    except Exception:
-        try:
-            if c:
+            try:
+                await c.log_out()
+            except Exception:
                 await c.disconnect()
-        except Exception:
-            pass
+    except Exception:
+        pass
     delete_account(acc_id)
     userbot_state.pop(acc_id, None)
+    save_userbot_enabled(acc_id, False)
     await m.answer(f"🚪 Аккаунт #{acc_id} ({esc(acc['name'])}) удалён и разлогинен.")
 
 
@@ -1594,8 +1695,14 @@ async def cmd_del_account(m: Message):
     if len(parts) < 2 or not parts[1].isdigit():
         await m.answer("Использование: /del_account &lt;id&gt;")
         return
-    delete_account(int(parts[1]))
-    await m.answer(f"✅ Аккаунт #{parts[1]} удалён")
+    acc_id = int(parts[1])
+    try:
+        await detach_userbot_listener(acc_id)
+    except Exception:
+        pass
+    delete_account(acc_id)
+    save_userbot_enabled(acc_id, False)
+    await m.answer(f"✅ Аккаунт #{acc_id} удалён")
 
 
 @router.message(Command("send"))
@@ -1753,11 +1860,21 @@ async def cmd_userbot(m: Message):
     if not acc:
         await m.answer("❌ Аккаунт не найден")
         return
+
     if cmd == "on":
         userbot_state.setdefault(acc_id, {})["enabled"] = True
-        await m.answer(f"🤖 Userbot-агент включён для #{acc_id} ({esc(acc['name'])}).")
+        save_userbot_enabled(acc_id, True)
+        set_setting(f"userbot_admin_chat:{acc_id}", str(m.chat.id))
+        await attach_userbot_listener(acc_id, m.chat.id, m.bot)
+        await m.answer(
+            f"🤖 Userbot-агент включён для #{acc_id} ({esc(acc['name'])}).\n"
+            "Теперь он слушает входящие сообщения на аккаунте и отвечает по промту.\n"
+            "Логи его действий будут приходить сюда."
+        )
     elif cmd == "off":
         userbot_state.setdefault(acc_id, {})["enabled"] = False
+        save_userbot_enabled(acc_id, False)
+        await detach_userbot_listener(acc_id)
         await m.answer(f"🛑 Userbot-агент выключен для #{acc_id}.")
     else:
         await m.answer("❓ on / off / status")
@@ -1774,7 +1891,11 @@ async def cmd_userbot_status(m: Message):
     lines = ["🤖 <b>Статус userbot-агентов:</b>\n"]
     for a in accs:
         en = userbot_state.get(a["id"], {}).get("enabled", False)
-        lines.append(f"#{a['id']} {esc(a['name'])} — {'🟢 on' if en else '🔴 off'}")
+        li = a["id"] in userbot_listeners
+        lines.append(
+            f"#{a['id']} {esc(a['name'])} — "
+            f"{'🟢 on' if en else '🔴 off'} | listener={'✅' if li else '❌'}"
+        )
     lines.append(f"\n🧠 Промт: <code>{esc(get_userbot_prompt()[:200])}</code>")
     await m.answer("\n".join(lines))
 
@@ -1798,6 +1919,35 @@ async def cmd_agent(m: Message, state: FSMContext):
         return
     await m.answer("🤖 Агент думает…")
     await userbot_agent_turn(acc_id, parts[2].strip(), m.chat.id, m.bot)
+
+
+@router.message(Command("debug"))
+async def cmd_debug(m: Message, state: FSMContext):
+    if not is_admin(m.from_user.id):
+        return
+    st = await state.get_state()
+    lines = [
+        "🔧 <b>Debug</b>",
+        f"State: <code>{esc(st)}</code>",
+        f"Admin: ✅",
+        f"Blocked: {'⛔' if is_blocked(m.from_user.id) else '✅'}",
+    ]
+    try:
+        r = await giga.chat([{"role": "user", "content": "ping"}], timeout=15)
+        content = str(r["choices"][0]["message"]["content"])[:80]
+        lines.append(f"GigaChat: ✅ {esc(content)}")
+    except Exception as e:
+        lines.append(f"GigaChat: ❌ {esc(str(e)[:200])}")
+
+    accs = get_accounts()
+    lines.append(f"\nАккаунтов: {len(accs)}")
+    for a in accs:
+        en = userbot_state.get(a["id"], {}).get("enabled", False)
+        li = a["id"] in userbot_listeners
+        lines.append(
+            f"#{a['id']} {esc(a['name'])} — enabled={en} listener={li}"
+        )
+    await m.answer("\n".join(lines)[:4000])
 
 
 # ---------- START MIRROR ----------
@@ -1982,7 +2132,10 @@ async def admin_cb(c: CallbackQuery, state: FSMContext):
         lines = ["🤖 <b>Userbot-агенты</b>\n"]
         for a in accs:
             en = userbot_state.get(a["id"], {}).get("enabled", False)
-            lines.append(f"#{a['id']} {esc(a['name'])} — {'🟢 on' if en else '🔴 off'}")
+            li = a["id"] in userbot_listeners
+            lines.append(
+                f"#{a['id']} {esc(a['name'])} — {'🟢 on' if en else '🔴 off'} | listener={'✅' if li else '❌'}"
+            )
         lines.append(
             "\n/userbot_prompt — промт\n/userbot on &lt;id&gt;\n"
             "/userbot off &lt;id&gt;\n/agent &lt;id&gt; &lt;команда&gt;"
@@ -2046,9 +2199,13 @@ async def main():
         logger.warning("delete_webhook: %s", e)
 
     await start_health_server()
-
-    # фоновый цикл напоминаний
     asyncio.create_task(reminder_loop(bot))
+
+    # восстановить листенеры userbot после перезапуска
+    try:
+        await restore_userbots(bot)
+    except Exception as e:
+        logger.error(f"restore_userbots: {e}")
 
     logger.info("Бот запущен. Админы: %s", ADMIN_IDS)
     await dp.start_polling(bot)
